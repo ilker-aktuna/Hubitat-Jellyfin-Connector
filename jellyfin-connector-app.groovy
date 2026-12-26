@@ -113,10 +113,17 @@ private void ensureDevice() {
 private void discoverServers() {
     state.servers = [:]
     state.discovering = true
+    state.scanNext = 255   // cancels a scan that may still be running from an earlier click
     sendDiscovery()
     runIn(2, "sendDiscovery")
+    runIn(6, "scanIfNothingFound")
+}
+
+// The HTTP scan is only a fallback: it starts when the UDP broadcast found nothing within 6 seconds.
+void scanIfNothingFound() {
+    if (state.servers) { state.discovering = false; return }
     startScan()
-    runIn(15, "stopDiscovery")
+    runIn(35, "stopDiscovery")
 }
 
 void sendDiscovery() {
@@ -130,14 +137,13 @@ void stopDiscovery() { state.discovering = false }
 
 void discoveryResponse(resp) {
     List<String> candidates = rawCandidates(resp)
-    // Debug line: shows exactly what the hub delivered. Safe to remove once discovery works.
-    log.info "Jellyfin discovery raw response: candidates=${candidates} | resp=${resp}"
+    log.debug "Jellyfin discovery raw response: ${candidates}"
     Map info = null
     for (String c : candidates) {
         info = parseUdpJson(c)
         if (info) break
     }
-    if (!info) { log.warn "Jellyfin discovery: unparsable response (see the raw line above)"; return }
+    if (!info) { log.warn "Jellyfin discovery: unparsable response: ${candidates}"; return }
     def m = (info.Address.toString() =~ /^(https?):\/\/([^:\/]+)(?::(\d+))?/)
     if (!m.find()) return
     String scheme = m.group(1)
@@ -195,7 +201,7 @@ private String tryBase64Decode(String s) {
 
 private void startScan() {
     String ip = location.hub?.localIP
-    if (!ip || ip.split("\\.").size() != 4) { log.warn "Jellyfin scan: hub IP unknown"; return }
+    if (!ip || ip.split("\\.").size() != 4) { log.warn "Jellyfin scan: hub IP unknown"; state.discovering = false; return }
     state.scanPrefix = ip.substring(0, ip.lastIndexOf(".") + 1)
     state.scanNext = 1
     log.info "Jellyfin scan: ${state.scanPrefix}1-254 on port ${(settings.manualPort ?: 8096)}"
@@ -206,17 +212,18 @@ void scanBatch() {
     String prefix = state.scanPrefix
     int from = (state.scanNext ?: 255) as int
     if (!prefix || from > 254) return
-    int to = Math.min(254, from + 39)
+    // Hubitat warns at ~23 and errors at 25+ pending async HTTP requests per app, so: 20 requests, 2 s timeout, one batch every 2 s.
+    int to = Math.min(254, from + 19)
     int port = (settings.manualPort ?: 8096) as int
     (from..to).each { int n ->
         try {
             asynchttpGet("scanResponse",
-                [uri: "http://${prefix}${n}:${port}", path: "/System/Info/Public", timeout: 3, contentType: "application/json"],
+                [uri: "http://${prefix}${n}:${port}", path: "/System/Info/Public", timeout: 2, contentType: "application/json"],
                 [host: "${prefix}${n}".toString(), port: port])
         } catch (ignored) { }
     }
     state.scanNext = to + 1
-    if (to < 254) runIn(1, "scanBatch")
+    if (to < 254) runIn(2, "scanBatch")
 }
 
 void scanResponse(resp, Map data) {

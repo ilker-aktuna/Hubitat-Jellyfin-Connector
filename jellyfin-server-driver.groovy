@@ -222,10 +222,14 @@ void wsConnect() {
     if (!settings.host || !settings.apiKey) return
     if (state.wsConnected) state.expectClose = true
     try { interfaces.webSocket.close() } catch (ignored) { }
-    String url = "${settings.useSsl ? 'wss' : 'ws'}://${settings.host}:${settings.port ?: 8096}/socket?api_key=${settings.apiKey}&deviceId=${ownDeviceId()}"
+    // Jellyfin 12 turns the legacy api_key authentication off, which shows up as "403 Forbidden" on the
+    // WebSocket handshake. Send the modern credentials too: the Authorization header (headers option)
+    // and the ApiKey query parameter. api_key stays in the URL for older servers.
+    String key = settings.apiKey as String
+    String url = "${settings.useSsl ? 'wss' : 'ws'}://${settings.host}:${settings.port ?: 8096}/socket?ApiKey=${key}&api_key=${key}&deviceId=${ownDeviceId()}"
     logDebug "Connecting WebSocket"
     try {
-        interfaces.webSocket.connect([pingInterval: 30, ignoreSSLIssues: true], url)
+        interfaces.webSocket.connect([pingInterval: 30, ignoreSSLIssues: true, headers: authHeaders()], url)
     } catch (e) {
         log.warn "WebSocket connect error: ${e.message}"
         scheduleReconnect()
@@ -237,6 +241,7 @@ void webSocketStatus(String status) {
     if (status.startsWith("status: open")) {
         state.wsConnected = true
         state.wsFails = 0
+        state.wsAuthWarned = false
         state.expectClose = false
         sendEventIf("webSocket", "connected")
         wsSend([MessageType: "SessionsStart", Data: "0,${Math.max(500, (settings.wsPushMs ?: 2000) as int)}"])
@@ -246,6 +251,10 @@ void webSocketStatus(String status) {
         scheduleReconnect()
     } else if (status.startsWith("failure:")) {
         state.expectClose = false
+        if ((status.contains("403") || status.contains("401")) && !state.wsAuthWarned) {
+            state.wsAuthWarned = true
+            log.warn "Jellyfin rejected the WebSocket handshake (${status}). Polling keeps working. Check the API key, the Jellyfin version and any reverse proxy in front of it (it must forward WebSocket upgrades on /socket)."
+        }
         scheduleReconnect()
     }
 }
